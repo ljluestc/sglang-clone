@@ -2249,6 +2249,11 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Prefetch host-table engram rows (placement 'cpu') a few engram layers ahead
+    # on a side stream during the forward (engram_prefetch.py); eager forwards only.
+    SGLANG_OPT_DSV41_ENGRAM_HOST_PREFETCH = EnvBool(False)
+    # Engram layers in flight; device staging holds depth + 1 layers' rows.
+    SGLANG_OPT_DSV41_ENGRAM_HOST_PREFETCH_DEPTH = EnvInt(2)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

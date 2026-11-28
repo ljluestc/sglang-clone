@@ -97,6 +97,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
+from sglang.srt.layers.engram_prefetch import EngramHostPrefetcher
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -4046,6 +4047,13 @@ class DeepseekV4Model(nn.Module):
                 self.engram_layout,
                 image_token_id=_engram_image_token_id(config),
             )
+        self.engram_prefetcher = (
+            EngramHostPrefetcher.from_model(
+                self, torch.device("cuda", torch.cuda.current_device())
+            )
+            if _is_cuda and self.engram_hasher is not None
+            else None
+        )
 
         if not _is_cuda:
             self.use_fused_mhc_post_pre = (
@@ -4207,6 +4215,12 @@ class DeepseekV4Model(nn.Module):
                 bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
+            if (
+                self.engram_prefetcher is not None
+                and not cp_extend
+                and forward_batch.engram_staged_rows is None
+            ):
+                self.engram_prefetcher.begin(hash_ids)
         tail = None
         if (
             self.late_layer_start is not None
@@ -4383,18 +4397,26 @@ class DeepseekV4Model(nn.Module):
                     )
             engram = self.layers[i].engram
             if engram is not None:
+                layer_hash_ids = hash_ids[:, engram.layer_hash_index]
+                emb = None
+                if self.engram_prefetcher is not None:
+                    emb = self.engram_prefetcher.take(
+                        engram.layer_hash_index, layer_hash_ids
+                    )
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 hidden_states = engram(
                     state.residual,
-                    hash_ids[:, engram.layer_hash_index],
+                    layer_hash_ids,
                     forward_batch,
                     input_ids=input_ids,
                     cp_all_tokens=cp_extend,
                     gate_basis=(
                         getattr(self, "engram_gate_basis", None) if _is_npu else None
                     ),
+                    emb=emb,
                 )
+                del layer_hash_ids, emb
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)

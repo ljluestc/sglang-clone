@@ -1435,6 +1435,39 @@ class EngramEmbedding(nn.Module):
         assert self.shared_host_table_without_ats
         self.staged_by_scheduler = True
 
+    @property
+    def host_rows_prefetchable(self) -> bool:
+        """Host rows the forward reads with one gather, plus for per-rank shards the
+        TP all-reduce; the DP-attention lookups need collectives of their own."""
+        return (
+            self.host_table is not None
+            and self.peer is None
+            and (self._shared or self.tp_size == 1 or get_parallel().attn_dp_size == 1)
+        )
+
+    def gather_host_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        """The host-table part of the lookup, no collective: every row in the shared
+        layout, this rank's rows (zero for the rest) in the per-rank one."""
+        if not self._shared:
+            return self._owned_rows(indices)
+        out = self.new_rows(indices)
+        engram_gather(
+            *self._table_ptrs(),
+            indices.reshape(-1),
+            out.view(-1, self.dim),
+            self.dim,
+            FP8_BLOCK_SIZE,
+            sort_ids=self._sort_host_reads,
+            mxfp4=self.mxfp4,
+        )
+        return out
+
+    def reduce_host_rows(self, values: torch.Tensor) -> torch.Tensor:
+        """Finish a gather_host_rows lookup: reassemble per-rank shards over TP."""
+        if self._shared or self.tp_size == 1:
+            return values
+        return self._reduce_owned_rows(values)
+
     def _table_ptrs(self) -> tuple[int, int]:
         if self.host_table is None:
             return self.weight.data_ptr(), self.scale.data_ptr()
@@ -1483,19 +1516,7 @@ class EngramEmbedding(nn.Module):
             # also covers the prefill CP and DP paths below without a collective.
             return self.peer.lookup(indices)
         if self._shared:
-            if indices.shape[0] == 0:
-                return self.new_rows(indices)
-            out = self.new_rows(indices)
-            engram_gather(
-                *self._table_ptrs(),
-                indices.reshape(-1),
-                out.view(-1, self.dim),
-                self.dim,
-                FP8_BLOCK_SIZE,
-                sort_ids=self._sort_host_reads,
-                mxfp4=self.mxfp4,
-            )
-            return out
+            return self.gather_host_rows(indices)
         if cp_all_tokens and self.tp_size > 1:
             # Prefill CP: gather the hash ids over the CP group first so every
             # TP rank looks up the same indices, then keep this rank's slice.
@@ -1852,22 +1873,14 @@ class Engram(nn.Module):
         input_ids: torch.Tensor,
         cp_all_tokens: bool = False,
         gate_basis: torch.Tensor | None = None,
+        emb: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
-        layer."""
+        layer; emb, when given, the rows EngramHostPrefetcher already looked up."""
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
-        if (
-            self.embed.staged_by_scheduler
-            and forward_batch is not None
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and is_in_breakable_cuda_graph()
-        ):
-            # Every replay stages new rows, so the lookup runs between segments.
-            emb = self.embed.new_rows(hash_ids)
-            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
-        else:
-            emb = self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
+        if emb is None:
+            emb = self._lookup_rows(hash_ids, forward_batch, cp_all_tokens)
         if x.shape[0] == 0:
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
             # empty M.
@@ -1885,6 +1898,24 @@ class Engram(nn.Module):
             self.image_token_id,
             gate_basis,
         )
+
+    def _lookup_rows(
+        self,
+        hash_ids: torch.Tensor,
+        forward_batch: Optional[ForwardBatch],
+        cp_all_tokens: bool,
+    ) -> torch.Tensor:
+        if (
+            self.embed.staged_by_scheduler
+            and forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and is_in_breakable_cuda_graph()
+        ):
+            # Every replay stages new rows, so the lookup runs between segments.
+            emb = self.embed.new_rows(hash_ids)
+            _bcg_engram_embed(self, hash_ids, cp_all_tokens, emb)
+            return emb
+        return self.embed_rows(hash_ids, forward_batch, cp_all_tokens)
 
     def embed_rows(
         self,
