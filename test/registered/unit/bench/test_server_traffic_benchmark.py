@@ -19,7 +19,7 @@ from sglang.benchmark.traffic_requests import set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 # Gap between the two trace rows; far above the stub server's response time.
 TRACE_GAP_MS = 400.0
